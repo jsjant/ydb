@@ -5498,12 +5498,20 @@ Y_UNIT_TEST_SUITE(Cdc) {
         queries.CheckWritesAndReads();
     }
 
-    void CheckImagePrechargeColumnFamily(bool separateFamily, bool limitMemory) {
+    enum class EImagePrechargeCase {
+        Upsert,
+        VolatileDelete,
+        LimitedUpsert,
+    };
+
+    void CheckImagePrechargeColumnFamily(EImagePrechargeCase test, bool separateFamily) {
+        const bool erase = test == EImagePrechargeCase::VolatileDelete;
+        const bool limitMemory = test == EImagePrechargeCase::LimitedUpsert;
         TPortManager portManager;
         auto settings = TServerSettings(portManager.GetPort(2134), {}, DefaultPQConfig())
             .SetUseRealThreads(false)
             .SetDomainName("Root")
-            .SetEnableDataShardVolatileTransactions(false);
+            .SetEnableDataShardVolatileTransactions(erase);
         settings.AppConfig->MutableSharedCacheConfig()->SetMemoryLimit(0);
         TServer::TPtr server = new TServer(settings);
         auto& runtime = *server->GetRuntime();
@@ -5538,11 +5546,17 @@ Y_UNIT_TEST_SUITE(Cdc) {
             initialCells.push_back(TCell::Make(key * 10));
             initialCells.emplace_back(metadata.data(), metadata.size());
             updatedCells.push_back(TCell::Make(key));
-            updatedCells.push_back(TCell::Make(key * 100));
-            expected.push_back(TStringBuilder()
-                << R"({"key":[)" << key << R"(],"update":{},"ts":"***",)"
-                << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "},"
-                << R"("newImage":{"value":)" << key * 100 << R"(,"metadata":)" << metadata << "}}");
+            if (erase) {
+                expected.push_back(TStringBuilder()
+                    << R"({"key":[)" << key << R"(],"erase":{},"ts":"***",)"
+                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "}}");
+            } else {
+                updatedCells.push_back(TCell::Make(key * 100));
+                expected.push_back(TStringBuilder()
+                    << R"({"key":[)" << key << R"(],"update":{},"ts":"***",)"
+                    << R"("oldImage":{"value":)" << key * 10 << R"(,"metadata":)" << metadata << "},"
+                    << R"("newImage":{"value":)" << key * 100 << R"(,"metadata":)" << metadata << "}}");
+            }
         }
         Upsert(runtime, sender, shard, tableId, {}, NKikimrDataEvents::TEvWrite::MODE_IMMEDIATE,
             {1, 2, 3}, initialCells);
@@ -5566,15 +5580,21 @@ Y_UNIT_TEST_SUITE(Cdc) {
         });
         RebootTablet(runtime, shard, sender);
 
-        // The write omits metadata, but both CDC images must include it.
-        const auto prepared = Upsert(runtime, sender, shard, currentTableId, 100,
-            NKikimrDataEvents::TEvWrite::MODE_PREPARE, {1, 2}, updatedCells);
+        // Neither write supplies metadata, but the old image must include it.
+        using TWrite = NKikimrDataEvents::TEvWrite;
+        auto request = erase
+            ? MakeWriteRequest(100, TWrite::MODE_VOLATILE_PREPARE, TWrite::TOperation::OPERATION_DELETE,
+                currentTableId, {1}, updatedCells)
+            : MakeWriteRequest(100, TWrite::MODE_PREPARE, TWrite::TOperation::OPERATION_UPSERT,
+                currentTableId, {1, 2}, updatedCells);
+        const auto prepared = NKikimr::Write(runtime, sender, shard, std::move(request));
         const ui64 before = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady");
         SendProposeToCoordinator(runtime, sender, shards, {
             .TxId = prepared.GetTxId(),
             .Coordinator = prepared.GetDomainCoordinators(0),
             .MinStep = prepared.GetMinStep(),
             .MaxStep = prepared.GetMaxStep(),
+            .Volatile = erase,
         });
         WaitForWriteCompleted(runtime, sender);
         const ui64 retries = GetCumulativeCounter(runtime, shard, "DataShard/TxTabletNotReady") - before;
@@ -5591,11 +5611,15 @@ Y_UNIT_TEST_SUITE(Cdc) {
     }
 
     Y_UNIT_TEST_TWIN(ImagePrechargeColumnFamily, SeparateFamily) {
-        CheckImagePrechargeColumnFamily(SeparateFamily, false);
+        CheckImagePrechargeColumnFamily(EImagePrechargeCase::Upsert, SeparateFamily);
+    }
+
+    Y_UNIT_TEST_TWIN(ImagePrechargeDelete, SeparateFamily) {
+        CheckImagePrechargeColumnFamily(EImagePrechargeCase::VolatileDelete, SeparateFamily);
     }
 
     Y_UNIT_TEST(ImagePrechargeWithMemoryLimit) {
-        CheckImagePrechargeColumnFamily(true, true);
+        CheckImagePrechargeColumnFamily(EImagePrechargeCase::LimitedUpsert, true);
     }
 
     Y_UNIT_TEST(ImagePrechargeSkipsReplacedRows) {
