@@ -421,7 +421,8 @@ public:
                     // Probing can pin cached values before the executor checks the
                     // transaction memory limit. Keep the existing retry path under a cap.
                     if (operationIndex == operationIndexToPrecharge && !txc.HasTxMemoryLimit() &&
-                        operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT)
+                        (operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_UPSERT ||
+                         operationType == NKikimrDataEvents::TEvWrite::TOperation::OPERATION_DELETE))
                     {
                         tags = userDb.GetPageFaultTags();
                     }
